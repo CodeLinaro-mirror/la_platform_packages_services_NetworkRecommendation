@@ -28,17 +28,17 @@ import android.net.wifi.ScanResult;
 import android.net.wifi.WifiConfiguration;
 import android.os.Bundle;
 import android.os.Handler;
+import android.support.annotation.VisibleForTesting;
 import android.text.TextUtils;
 import android.util.ArrayMap;
 import android.util.Log;
-
-import com.android.internal.annotations.GuardedBy;
-import com.android.internal.annotations.VisibleForTesting;
 
 import java.io.FileDescriptor;
 import java.io.PrintWriter;
 import java.util.ArrayList;
 import java.util.List;
+
+import javax.annotation.concurrent.GuardedBy;
 
 /**
  * In memory, debuggable network recommendation provider.
@@ -59,7 +59,7 @@ import java.util.List;
  *
  * <p>SCORE: "Quoted SSID",bssid|$RSSI_CURVE|metered|captivePortal|BADGE
  *
- * <p>RSSI_CURVE: start,bucketWidth,score,score,score,score,...
+ * <p>RSSI_CURVE: bucketWidth,score,score,score,score,...
  *
  * <p>curve, metered and captive portal are optional, as expressed by an empty value.
  *
@@ -69,31 +69,38 @@ import java.util.List;
  * <p>Eg, A high quality, paid network with captive portal:
  * $ adb shell dumpsys activity service DefaultNetworkRecommendationService addScore \
  * '\"Metered\",aa:bb:cc:dd:ee:ff\|
- * -150,10,-128,-128,-128,-128,-128,-128,-128,-128,27,27,27,27,27,-128\|1\|1'
+ * 10,-128,-128,-128,-128,-128,-128,-128,-128,27,27,27,27,27,-128\|1\|1'
  *
  * <p>Eg, A high quality, unmetered network with captive portal:
  * $ adb shell dumpsys activity service DefaultNetworkRecommendationService addScore \
  * '\"Captive\",aa:bb:cc:dd:ee:ff\|
- * -150,10,-128,-128,-128,-128,-128,-128,-128,-128,28,28,28,28,28,-128\|0\|1'
+ * 10,-128,-128,-128,-128,-128,-128,-128,-128,28,28,28,28,28,-128\|0\|1'
  *
  * <p>Eg, A high quality, unmetered network with any bssid:
  * $ adb shell dumpsys activity service DefaultNetworkRecommendationService addScore \
  * '\"AnySsid\",00:00:00:00:00:00\|
- * -150,10,-128,-128,-128,-128,-128,-128,-128,-128,29,29,29,29,29,-128\|0\|0'
+ * 10,-128,-128,-128,-128,-128,-128,-128,-128,29,29,29,29,29,-128\|0\|0'
  */
 @VisibleForTesting
 public class DefaultNetworkRecommendationProvider
-        extends NetworkRecommendationProvider {
+        extends NetworkRecommendationProvider implements SynchronousNetworkRecommendationProvider {
     static final String TAG = "DefaultNetRecProvider";
     static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
     static final boolean VERBOSE = Log.isLoggable(TAG, Log.VERBOSE);
 
     private static final String WILDCARD_MAC = "00:00:00:00:00:00";
 
+    /**
+     * The lowest RSSI value at which a fixed score should apply.
+     * Only used for development / testing purpose.
+     */
+    @VisibleForTesting
+    static final int CONSTANT_CURVE_START = -150;
+
     @VisibleForTesting
     static final RssiCurve BADGE_CURVE_SD =
             new RssiCurve(
-                    -150 /* start */,
+                    CONSTANT_CURVE_START,
                     10 /* bucketWidth */,
                     new byte[] {0, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10},
                     0 /* defaultActiveNetworkBoost */);
@@ -101,7 +108,7 @@ public class DefaultNetworkRecommendationProvider
     @VisibleForTesting
     static final RssiCurve BADGE_CURVE_HD =
             new RssiCurve(
-                    -150 /* start */,
+                    CONSTANT_CURVE_START,
                     10 /* bucketWidth */,
                     new byte[] {0, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20},
                     0 /* defaultActiveNetworkBoost */);
@@ -109,7 +116,7 @@ public class DefaultNetworkRecommendationProvider
     @VisibleForTesting
     static final RssiCurve BADGE_CURVE_4K =
             new RssiCurve(
-                    -150 /* start */,
+                    CONSTANT_CURVE_START,
                     10 /* bucketWidth */,
                     new byte[] {0, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30},
                     0 /* defaultActiveNetworkBoost */);
@@ -132,10 +139,19 @@ public class DefaultNetworkRecommendationProvider
         mStorage = storage;
     }
 
-    /** Recommend the wireless network with the highest RSSI. */
+    /**
+     * Recommend the wireless network with the highest RSSI and run
+     * {@link ResultCallback#onResult(RecommendationResult)}.
+     */
     @Override
     public void onRequestRecommendation(RecommendationRequest request,
             ResultCallback callback) {
+        callback.onResult(requestRecommendation(request));
+    }
+
+    @Override
+    /** Recommend the wireless network with the highest RSSI. */
+    public RecommendationResult requestRecommendation(RecommendationRequest request) {
         ScanResult recommendedScanResult = null;
         int recommendedScore = Integer.MIN_VALUE;
 
@@ -154,7 +170,8 @@ public class DefaultNetworkRecommendationProvider
                 }
 
                 final NetworkKey networkKey = new NetworkKey(
-                        new WifiKey(quoteSsid(scanResult), scanResult.BSSID));
+                        new WifiKey(ScanResultUtil.createQuotedSSID(scanResult.SSID),
+                                scanResult.BSSID));
                 if (VERBOSE) Log.v(TAG, "Evaluating network: " + networkKey);
 
                 // We will only score networks we know about.
@@ -191,7 +208,7 @@ public class DefaultNetworkRecommendationProvider
         } else {
             // Build a configuration based on the scan.
             WifiConfiguration recommendedConfig = new WifiConfiguration();
-            recommendedConfig.SSID = quoteSsid(recommendedScanResult);
+            recommendedConfig.SSID = ScanResultUtil.createQuotedSSID(recommendedScanResult.SSID);
             recommendedConfig.BSSID = recommendedScanResult.BSSID;
             recommendedConfig.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE);
             recommendationResult = RecommendationResult
@@ -202,7 +219,7 @@ public class DefaultNetworkRecommendationProvider
             mRecommendationCounter++;
             if (DEBUG) Log.d(TAG, "Recommending network: " + configToString(mLastRecommended));
         }
-        callback.onResult(recommendationResult);
+        return recommendationResult;
     }
 
     /** Score networks based on a few properties ... */
@@ -306,11 +323,10 @@ public class DefaultNetworkRecommendationProvider
         NetworkKey networkKey = new NetworkKey(new WifiKey(splitWifiKey[0], splitWifiKey[1]));
 
         String[] splitRssiCurve = splitScore[1].split(",");
-        int start = Integer.parseInt(splitRssiCurve[0]);
-        int bucketWidth = Integer.parseInt(splitRssiCurve[1]);
-        byte[] rssiBuckets = new byte[splitRssiCurve.length - 2];
-        for (int i = 2; i < splitRssiCurve.length; i++) {
-            rssiBuckets[i - 2] = Integer.valueOf(splitRssiCurve[i]).byteValue();
+        int bucketWidth = Integer.parseInt(splitRssiCurve[0]);
+        byte[] rssiBuckets = new byte[splitRssiCurve.length - 1];
+        for (int i = 1; i < splitRssiCurve.length; i++) {
+            rssiBuckets[i - 1] = Integer.valueOf(splitRssiCurve[i]).byteValue();
         }
 
         boolean meteredHint = "1".equals(splitScore[2]);
@@ -332,7 +348,7 @@ public class DefaultNetworkRecommendationProvider
                         ScoredNetwork.ATTRIBUTES_KEY_BADGING_CURVE, BADGE_CURVE_4K);
             }
         }
-        RssiCurve rssiCurve = new RssiCurve(start, bucketWidth, rssiBuckets, 0);
+        RssiCurve rssiCurve = new RssiCurve(CONSTANT_CURVE_START, bucketWidth, rssiBuckets, 0);
         return new ScoredNetwork(networkKey, rssiCurve, meteredHint, attributes);
     }
 
@@ -345,23 +361,8 @@ public class DefaultNetworkRecommendationProvider
                 .append("ID=").append(config.networkId)
                 .append(",SSID=").append(config.SSID)
                 .append(",useExternalScores=").append(config.useExternalScores)
-                .append(",meteredHint=").append(config.meteredHint)
-                .append(",meteredOverride=").append(config.meteredOverride);
+                .append(",meteredHint=").append(config.meteredHint);
         return sb.toString();
-    }
-
-    /**
-     * Add quotes to ScanResult ssids. WifiConfigurations, WifiKeys and ScoredNetworks have the
-     * SSID quoted but scan results don't.
-     */
-    private static String quoteSsid(ScanResult scanResult) {
-        if (scanResult.wifiSsid != null) {
-            return "\"" + scanResult.wifiSsid + "\"";
-        } else if (scanResult.SSID != null) {
-            return "\"" + scanResult.SSID + "\"";
-        } else {
-            throw new IllegalArgumentException("ScanResult is missing an SSID.");
-        }
     }
 
     /** Stores scores about networks. Initial implementation is in-memory-only. */
@@ -421,4 +422,10 @@ public class DefaultNetworkRecommendationProvider
             }
         }
     }
+
+    @Override
+    public ScoredNetwork getCachedScoredNetwork(NetworkKey networkKey) {
+        return mStorage.get(networkKey);
+    }
+
 }
