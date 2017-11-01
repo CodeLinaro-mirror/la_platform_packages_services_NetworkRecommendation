@@ -16,6 +16,7 @@
 
 package com.android.networkrecommendation;
 
+import android.content.Context;
 import android.net.NetworkKey;
 import android.net.NetworkRecommendationProvider;
 import android.net.NetworkScoreManager;
@@ -27,16 +28,18 @@ import android.net.WifiKey;
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiConfiguration;
 import android.os.Bundle;
-import android.os.Handler;
 import android.support.annotation.VisibleForTesting;
 import android.text.TextUtils;
 import android.util.ArrayMap;
-import android.util.Log;
+
+import com.android.networkrecommendation.util.Blog;
+import com.android.networkrecommendation.util.SsidUtil;
 
 import java.io.FileDescriptor;
 import java.io.PrintWriter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Executor;
 
 import javax.annotation.concurrent.GuardedBy;
 
@@ -49,13 +52,13 @@ import javax.annotation.concurrent.GuardedBy;
  * <p>This recommender is not yet recommended for non-development devices.
  *
  * <p>To debug:
- * $ adb shell dumpsys activity service DefaultNetworkRecommendationService
+ * $ adb shell dumpsys activity service NetworkRecommendationService
  *
  * <p>Clear stored scores:
- * $ adb shell dumpsys activity service DefaultNetworkRecommendationService clear
+ * $ adb shell dumpsys activity service NetworkRecommendationService clear
  *
  * <p>Score a network:
- * $ adb shell dumpsys activity service DefaultNetworkRecommendationService addScore $SCORE
+ * $ adb shell dumpsys activity service NetworkRecommendationService addScore $SCORE
  *
  * <p>SCORE: "Quoted SSID",bssid|$RSSI_CURVE|metered|captivePortal|BADGE
  *
@@ -67,17 +70,17 @@ import javax.annotation.concurrent.GuardedBy;
  *
  * <p>All commands should be executed on one line, no spaces between each line of the command..
  * <p>Eg, A high quality, paid network with captive portal:
- * $ adb shell dumpsys activity service DefaultNetworkRecommendationService addScore \
+ * $ adb shell dumpsys activity service NetworkRecommendationService addScore \
  * '\"Metered\",aa:bb:cc:dd:ee:ff\|
  * 10,-128,-128,-128,-128,-128,-128,-128,-128,27,27,27,27,27,-128\|1\|1'
  *
  * <p>Eg, A high quality, unmetered network with captive portal:
- * $ adb shell dumpsys activity service DefaultNetworkRecommendationService addScore \
+ * $ adb shell dumpsys activity service NetworkRecommendationService addScore \
  * '\"Captive\",aa:bb:cc:dd:ee:ff\|
  * 10,-128,-128,-128,-128,-128,-128,-128,-128,28,28,28,28,28,-128\|0\|1'
  *
  * <p>Eg, A high quality, unmetered network with any bssid:
- * $ adb shell dumpsys activity service DefaultNetworkRecommendationService addScore \
+ * $ adb shell dumpsys activity service NetworkRecommendationService addScore \
  * '\"AnySsid\",00:00:00:00:00:00\|
  * 10,-128,-128,-128,-128,-128,-128,-128,-128,29,29,29,29,29,-128\|0\|0'
  */
@@ -85,8 +88,6 @@ import javax.annotation.concurrent.GuardedBy;
 public class DefaultNetworkRecommendationProvider
         extends NetworkRecommendationProvider implements SynchronousNetworkRecommendationProvider {
     static final String TAG = "DefaultNetRecProvider";
-    static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
-    static final boolean VERBOSE = Log.isLoggable(TAG, Log.VERBOSE);
 
     private static final String WILDCARD_MAC = "00:00:00:00:00:00";
 
@@ -132,9 +133,10 @@ public class DefaultNetworkRecommendationProvider
     @GuardedBy("mStatsLock")
     private int mScoreCounter = 0;
 
-    public DefaultNetworkRecommendationProvider(Handler handler,
+
+    public DefaultNetworkRecommendationProvider(Context context, Executor executor,
             NetworkScoreManager scoreManager, ScoreStorage storage) {
-        super(handler);
+        super(context, executor);
         mScoreManager = scoreManager;
         mStorage = storage;
     }
@@ -159,39 +161,39 @@ public class DefaultNetworkRecommendationProvider
         if (results != null) {
             for (int i = 0; i < results.length; i++) {
                 final ScanResult scanResult = results[i];
-                if (VERBOSE) Log.v(TAG, "Scan: " + scanResult + " " + i);
+                Blog.v(TAG, "Scan: " + scanResult + " " + i);
 
                 // We only want to recommend open networks. This check is taken from
                 // places like WifiNotificationController and will be extracted to ScanResult in
                 // a future CL.
                 if (!"[ESS]".equals(scanResult.capabilities)) {
-                    if (VERBOSE) Log.v(TAG, "Discarding closed network: " + scanResult);
+                    Blog.v(TAG, "Discarding closed network: " + scanResult);
                     continue;
                 }
 
                 final NetworkKey networkKey = new NetworkKey(
-                        new WifiKey(ScanResultUtil.createQuotedSSID(scanResult.SSID),
+                        new WifiKey(SsidUtil.quoteSsid(scanResult.SSID),
                                 scanResult.BSSID));
-                if (VERBOSE) Log.v(TAG, "Evaluating network: " + networkKey);
+                Blog.v(TAG, "Evaluating network: " + networkKey);
 
                 // We will only score networks we know about.
                 final ScoredNetwork network = mStorage.get(networkKey);
                 if (network == null) {
-                    if (VERBOSE) Log.v(TAG, "Discarding unscored network: " + scanResult);
+                    Blog.v(TAG, "Discarding unscored network: " + scanResult);
                     continue;
                 }
 
                 final int score = network.rssiCurve.lookupScore(scanResult.level);
-                if (VERBOSE) Log.d(TAG, "Scored " + scanResult + ": " + score);
+                Blog.v(TAG, "Scored " + scanResult + ": " + score);
                 if (score > recommendedScore) {
                     recommendedScanResult = scanResult;
                     recommendedScore = score;
-                    if (VERBOSE) Log.d(TAG, "New recommended network: " + scanResult);
+                    Blog.v(TAG, "New recommended network: " + scanResult);
                     continue;
                 }
             }
         } else {
-            Log.w(TAG, "Received null scan results in request.");
+            Blog.w(TAG, "Received null scan results in request.");
         }
 
         // If we ended up without a recommendation, recommend the provided configuration
@@ -199,16 +201,16 @@ public class DefaultNetworkRecommendationProvider
         // empty recommendation.
         RecommendationResult recommendationResult;
         if (recommendedScanResult == null) {
-            if (request.getCurrentSelectedConfig() != null) {
+            if (request.getDefaultWifiConfig() != null) {
                 recommendationResult = RecommendationResult
-                        .createConnectRecommendation(request.getCurrentSelectedConfig());
+                        .createConnectRecommendation(request.getDefaultWifiConfig());
             } else {
                 recommendationResult = RecommendationResult.createDoNotConnectRecommendation();
             }
         } else {
             // Build a configuration based on the scan.
             WifiConfiguration recommendedConfig = new WifiConfiguration();
-            recommendedConfig.SSID = ScanResultUtil.createQuotedSSID(recommendedScanResult.SSID);
+            recommendedConfig.SSID = SsidUtil.quoteSsid(recommendedScanResult.SSID);
             recommendedConfig.BSSID = recommendedScanResult.BSSID;
             recommendedConfig.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE);
             recommendationResult = RecommendationResult
@@ -217,7 +219,7 @@ public class DefaultNetworkRecommendationProvider
         synchronized (mStatsLock) {
             mLastRecommended = recommendationResult.getWifiConfiguration();
             mRecommendationCounter++;
-            if (DEBUG) Log.d(TAG, "Recommending network: " + configToString(mLastRecommended));
+            Blog.d(TAG, "Recommending network: " + configToString(mLastRecommended));
         }
         return recommendationResult;
     }
@@ -254,7 +256,7 @@ public class DefaultNetworkRecommendationProvider
             return;
         }
 
-        if (DEBUG) Log.d(TAG, "Scored networks: " + scoredNetworks);
+        Blog.d(TAG, "Scored networks: " + scoredNetworks);
         safelyUpdateScores(scoredNetworks.toArray(new ScoredNetwork[scoredNetworks.size()]));
     }
 
@@ -303,7 +305,7 @@ public class DefaultNetworkRecommendationProvider
         try {
             mScoreManager.updateScores(networkScores);
         } catch (SecurityException e) {
-            Log.w(TAG, "Tried to update scores when not the active scorer.");
+            Blog.w(TAG, "Tried to update scores when not the active scorer.");
         }
     }
 
@@ -313,7 +315,7 @@ public class DefaultNetworkRecommendationProvider
         try {
             mScoreManager.clearScores();
         } catch (SecurityException e) {
-            Log.w(TAG, "Tried to update scores when not the active scorer.");
+            Blog.w(TAG, "Tried to update scores when not the active scorer.");
         }
     }
 
@@ -380,7 +382,7 @@ public class DefaultNetworkRecommendationProvider
          *     score as applying to any bssid with the provided ssid.
          */
         public void addScore(ScoredNetwork scoredNetwork) {
-            if (DEBUG) Log.d(TAG, "addScore: " + scoredNetwork);
+            Blog.d(TAG, "addScore: " + scoredNetwork);
             synchronized (mScores) {
                 mScores.put(scoredNetwork.networkKey, scoredNetwork);
             }
@@ -427,5 +429,4 @@ public class DefaultNetworkRecommendationProvider
     public ScoredNetwork getCachedScoredNetwork(NetworkKey networkKey) {
         return mStorage.get(networkKey);
     }
-
 }
